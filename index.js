@@ -1,43 +1,65 @@
 
 "use strict";
 
-const {GoogleAuth} = require("google-auth-library");
+const { GoogleAuth } = require("google-auth-library");
 
+// ============================================
 // GREENPOND CONFIGURATION
+// ============================================
+
 const PROJECT_ID = "greenpond-8bc17";
 const POND_ID = "greenpond01";
 
 const DATABASE_URL =
   "https://greenpond-8bc17-default-rtdb.firebaseio.com";
 
-// Testing thresholds only.
-// Adjust for the fish species and pond.
+// TEST THRESHOLDS ONLY
+// Adjust based on the actual fish species.
 const TEMP_MIN = 25;
 const TEMP_MAX = 32;
+
 const PH_MIN = 6.5;
 const PH_MAX = 8.5;
 
+// ESP32 connection timeout: 10 minutes
 const OFFLINE_MS = 10 * 60 * 1000;
 
-// Authenticate using GitHub Workload Identity.
+// ============================================
+// GOOGLE CLOUD AUTHENTICATION
+// ============================================
+
+// Uses GitHub Actions Workload Identity Federation.
+// No private service-account JSON key required.
+
 const auth = new GoogleAuth({
   scopes: [
     "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/firebase.database",
+    "https://www.googleapis.com/auth/userinfo.email",
   ],
 });
 
-const rootPath = `ponds/${POND_ID}`;
+let authClient = null;
 
-async function getToken() {
-  const client = await auth.getClient();
-  const token = await client.getAccessToken();
-
-  if (!token.token) {
-    throw new Error("Google authentication failed");
+async function getAccessToken() {
+  if (!authClient) {
+    authClient = await auth.getClient();
   }
 
-  return token.token;
+  const result = await authClient.getAccessToken();
+
+  if (!result.token) {
+    throw new Error(
+      "Google Cloud authentication failed."
+    );
+  }
+
+  return result.token;
 }
+
+// ============================================
+// FIREBASE REALTIME DATABASE REQUESTS
+// ============================================
 
 async function databaseRequest(
   path,
@@ -45,24 +67,30 @@ async function databaseRequest(
   data = undefined,
   extraHeaders = {}
 ) {
-  const token = await getToken();
+  const token = await getAccessToken();
+
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+    ...extraHeaders,
+  };
+
+  const options = {
+    method,
+    headers,
+  };
+
+  if (data !== undefined) {
+    options.body = JSON.stringify(data);
+  }
 
   const response = await fetch(
     `${DATABASE_URL}/${path}.json`,
-    {
-      method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-        ...extraHeaders,
-      },
-      ...(data !== undefined
-        ? {body: JSON.stringify(data)}
-        : {}),
-    }
+    options
   );
 
   const body = await response.text();
+
   let value = null;
 
   if (body) {
@@ -73,11 +101,14 @@ async function databaseRequest(
     }
   }
 
-  if (!response.ok) {
-    if (response.status === 412) {
-      return {conflict: true};
-    }
+  if (response.status === 412) {
+    return {
+      conflict: true,
+      value,
+    };
+  }
 
+  if (!response.ok) {
     throw new Error(
       `Database HTTP ${response.status}: ${body}`
     );
@@ -90,9 +121,14 @@ async function databaseRequest(
   };
 }
 
-async function read(path) {
-  return (await databaseRequest(path)).value;
+async function readDatabase(path) {
+  const result = await databaseRequest(path);
+  return result.value;
 }
+
+// ============================================
+// CLASSIFY WATER QUALITY
+// ============================================
 
 function classify(value, minimum, maximum) {
   if (
@@ -102,23 +138,35 @@ function classify(value, minimum, maximum) {
     return "unknown";
   }
 
-  if (value < minimum) return "low";
-  if (value > maximum) return "high";
+  if (value < minimum) {
+    return "low";
+  }
+
+  if (value > maximum) {
+    return "high";
+  }
 
   return "normal";
 }
 
-function abnormal(status) {
-  return status === "high" || status === "low";
+function isAbnormal(status) {
+  return status === "low" ||
+    status === "high";
 }
 
+// ============================================
+// SEND FIREBASE CLOUD MESSAGING ALERTS
+// ============================================
+
 async function sendNotification(alert) {
-  const subscribers = await read(
-    `${rootPath}/subscribers`
+  const subscribers = await readDatabase(
+    `ponds/${POND_ID}/subscribers`
   );
 
   if (!subscribers) {
-    console.log("No registered phones found");
+    console.log(
+      "GREENPOND: No registered phones found."
+    );
     return;
   }
 
@@ -126,21 +174,24 @@ async function sendNotification(alert) {
     ...new Set(
       Object.values(subscribers)
         .map((item) => item?.token)
-        .filter((item) =>
-          typeof item === "string" &&
-          item.length > 0
+        .filter(
+          (token) =>
+            typeof token === "string" &&
+            token.length > 0
         )
     ),
   ];
 
   if (tokens.length === 0) {
-    console.log("No valid FCM tokens");
+    console.log(
+      "GREENPOND: No valid FCM tokens."
+    );
     return;
   }
 
-  const accessToken = await getToken();
-
   for (const token of tokens) {
+    const accessToken = await getAccessToken();
+
     const response = await fetch(
       `https://fcm.googleapis.com/v1/projects/${PROJECT_ID}/messages:send`,
       {
@@ -152,14 +203,17 @@ async function sendNotification(alert) {
         body: JSON.stringify({
           message: {
             token,
+
             notification: {
               title: alert.title,
               body: alert.body,
             },
+
             data: {
               type: alert.type,
               pondId: POND_ID,
             },
+
             android: {
               priority: "HIGH",
               notification: {
@@ -173,43 +227,63 @@ async function sendNotification(alert) {
 
     if (!response.ok) {
       const error = await response.text();
+
       console.error(
         `FCM send failed (${response.status}):`,
         error
       );
+
       continue;
     }
 
     console.log(
-      `Sent ${alert.type} notification successfully`
+      `GREENPOND: ${alert.type} alert sent.`
     );
   }
 }
 
-function makeSensorAlerts(
-  oldState,
-  newState,
+// ============================================
+// GENERATE TEMPERATURE AND PH ALERTS
+// ============================================
+
+function createSensorAlerts(
+  previous,
+  next,
   reading
 ) {
   const alerts = [];
 
-  function check(key, label, unit) {
-    const before = oldState[key] || "unknown";
-    const after = newState[key] || "unknown";
+  function checkSensor(key, label, unit) {
+    const before =
+      previous[key] || "unknown";
 
-    if (after === "unknown") return;
+    const after =
+      next[key] || "unknown";
 
-    if (abnormal(after) && after !== before) {
+    if (after === "unknown") {
+      return;
+    }
+
+    // UNSAFE WATER QUALITY
+    if (
+      isAbnormal(after) &&
+      after !== before
+    ) {
       alerts.push({
         type: key,
         title: `GREENPOND: ${label} Alert!`,
         body:
           `${label} is ${after}: ` +
-          `${reading[key]}${unit}. Check your fishpond.`,
+          `${reading[key]}${unit}. ` +
+          "Please check your fishpond.",
       });
     }
 
-    if (abnormal(before) && after === "normal") {
+    // BACK TO NORMAL
+    if (
+      isAbnormal(before) &&
+      after === "normal"
+    ) {
       alerts.push({
         type: "recovery",
         title: "GREENPOND: Back to Normal",
@@ -220,25 +294,48 @@ function makeSensorAlerts(
     }
   }
 
-  check("temperature", "Temperature", "°C");
-  check("ph", "pH", "");
+  checkSensor(
+    "temperature",
+    "Temperature",
+    "°C"
+  );
+
+  checkSensor(
+    "ph",
+    "pH",
+    ""
+  );
 
   return alerts;
 }
 
-async function monitorGreenPond() {
-  console.log("Checking GREENPOND readings...");
+// ============================================
+// MAIN GREENPOND MONITORING FUNCTION
+// ============================================
 
-  const reading = await read(
-    `${rootPath}/readings/current`
+async function monitorGreenPond() {
+  console.log(
+    "GREENPOND: Checking water quality..."
   );
 
-  if (!reading || typeof reading !== "object") {
-    console.log("No sensor readings available");
+  const pondPath = `ponds/${POND_ID}`;
+
+  const reading = await readDatabase(
+    `${pondPath}/readings/current`
+  );
+
+  if (
+    !reading ||
+    typeof reading !== "object"
+  ) {
+    console.log(
+      "GREENPOND: No sensor readings available."
+    );
     return;
   }
 
   const now = Date.now();
+
   const timestamp = reading.timestamp;
 
   if (
@@ -248,131 +345,194 @@ async function monitorGreenPond() {
     timestamp > now + 60000
   ) {
     throw new Error(
-      "Invalid timestamp. Expected Unix milliseconds."
+      "Invalid reading timestamp. " +
+      "Expected Unix milliseconds."
     );
   }
 
-  const online = now - timestamp <= OFFLINE_MS;
+  // Check if ESP32 is still sending data.
+  const online =
+    now - timestamp <= OFFLINE_MS;
 
-  const temperature = classify(
+  const temperatureStatus = classify(
     reading.temperature,
     TEMP_MIN,
     TEMP_MAX
   );
 
-  const ph = classify(
+  const phStatus = classify(
     reading.ph,
     PH_MIN,
     PH_MAX
   );
 
-  const statePath = `${rootPath}/alertState`;
+  const statePath =
+    `${pondPath}/alertState`;
 
-  // Use an ETag to prevent two backend runs from
-  // updating the same alert state simultaneously.
+  // Read the previous alert state.
   const stateResponse = await databaseRequest(
     statePath,
     "GET",
     undefined,
-    {"X-Firebase-ETag": "true"}
+    {
+      "X-Firebase-ETag": "true",
+    }
   );
 
-  const previous = stateResponse.value || {};
+  const previous =
+    stateResponse.value || {};
+
   const lastTimestamp =
     previous.lastProcessedTimestamp || 0;
 
   if (timestamp < lastTimestamp) {
-    console.log("Ignoring an older reading");
+    console.log(
+      "GREENPOND: Older reading ignored."
+    );
     return;
   }
 
-  const hasNewReading = timestamp > lastTimestamp;
+  const hasNewReading =
+    timestamp > lastTimestamp;
 
+  // Prepare updated monitoring state.
   const next = {
     ...previous,
-    connection: online ? "online" : "offline",
-    lastProcessedTimestamp: Math.max(
-      timestamp,
-      lastTimestamp
-    ),
+
+    connection:
+      online ? "online" : "offline",
+
+    lastProcessedTimestamp:
+      Math.max(timestamp, lastTimestamp),
   };
 
+  // Only update sensor status for fresh readings.
   if (online && hasNewReading) {
-    if (temperature !== "unknown") {
-      next.temperature = temperature;
+    if (temperatureStatus !== "unknown") {
+      next.temperature = temperatureStatus;
     }
 
-    if (ph !== "unknown") {
-      next.ph = ph;
+    if (phStatus !== "unknown") {
+      next.ph = phStatus;
     }
   }
 
-  const sameState =
+  // Check whether anything changed.
+  if (
     JSON.stringify(previous) ===
-    JSON.stringify(next);
-
-  if (sameState) {
-    console.log("No changes detected");
+    JSON.stringify(next)
+  ) {
+    console.log(
+      "GREENPOND: No new changes detected."
+    );
     return;
   }
 
-  const saveResult = await databaseRequest(
+  // Atomically save the new status.
+  const result = await databaseRequest(
     statePath,
     "PUT",
     next,
-    {"if-match": stateResponse.etag || "null_etag"}
+    {
+      "if-match":
+        stateResponse.etag || "null_etag",
+    }
   );
 
-  if (saveResult.conflict) {
+  if (result.conflict) {
     console.log(
-      "Another run updated the state; skipping"
+      "GREENPOND: Another monitor updated the state."
     );
     return;
   }
 
   const alerts = [];
 
+  // TEMPERATURE, PH, AND RECOVERY
   if (online && hasNewReading) {
     alerts.push(
-      ...makeSensorAlerts(previous, next, reading)
+      ...createSensorAlerts(
+        previous,
+        next,
+        reading
+      )
     );
   }
 
+  // CONNECTION LOST
   if (
     previous.connection === "online" &&
     next.connection === "offline"
   ) {
     alerts.push({
       type: "connection",
-      title: "GREENPOND: Connection Lost!",
+
+      title:
+        "GREENPOND: Connection Lost!",
+
       body:
-        "The ESP32 has stopped sending readings. " +
+        "ESP32 stopped sending water readings. " +
         "Check its Wi-Fi and power supply.",
     });
   }
 
+  // CONNECTION RESTORED
   if (
     previous.connection === "offline" &&
     next.connection === "online"
   ) {
     alerts.push({
       type: "connection",
-      title: "GREENPOND: Connection Restored",
-      body: "The ESP32 is sending readings again.",
+
+      title:
+        "GREENPOND: Connection Restored",
+
+      body:
+        "The ESP32 is sending water " +
+        "quality readings again.",
     });
   }
 
+  // Send all detected notifications.
   for (const alert of alerts) {
     await sendNotification(alert);
   }
 
-  console.log("GREENPOND monitoring complete");
-  console.log("Connection:", next.connection);
-  console.log("Temperature:", next.temperature);
-  console.log("pH:", next.ph);
+  console.log(
+    "GREENPOND: Monitoring completed."
+  );
+
+  console.log(
+    "Connection:",
+    next.connection
+  );
+
+  console.log(
+    "Temperature:",
+    next.temperature
+  );
+
+  console.log(
+    "pH:",
+    next.ph
+  );
 }
 
-monitorGreenPond().catch((error) => {
-  console.error("Monitoring failed:", error.message);
-  process.exitCode = 1;
-});
+// ============================================
+// START GREENPOND BACKEND
+// ============================================
+
+monitorGreenPond()
+  .then(() => {
+    console.log(
+      "GREENPOND: Check finished successfully."
+    );
+  })
+  .catch((error) => {
+    console.error(
+      "GREENPOND MONITORING ERROR:",
+      error.message
+    );
+
+    process.exitCode = 1;
+  });

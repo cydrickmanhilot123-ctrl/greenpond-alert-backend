@@ -1,0 +1,17 @@
+
+{
+  "name": "greenpond-alert-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GREENPOND automatic water quality notification backend",
+  "main": "index.js",
+  "scripts": {
+    "check": "node index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0"
+  }
+}
